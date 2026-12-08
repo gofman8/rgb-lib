@@ -179,3 +179,84 @@ fn fail() {
         .list_transactions(Some(Online { id: 0 }), false);
     assert_matches!(result, Err(Error::Offline));
 }
+
+/// List the TXs of the wallet of `party` after it receives bitcoins from another wallet (the
+/// miner's), whose TX spends outputs the wallet doesn't own: first unconfirmed, then confirmed.
+fn incoming_common(party: &mut SinglesigParty) {
+    // unconfirmed
+    let guard = stop_mining_when_alone();
+    let txid = send_to_address(party.get_address());
+    let mut transactions = vec![];
+    assert!(wait_for_function(
+        || {
+            transactions = party.list_transactions_with_sync();
+            !transactions.is_empty()
+        },
+        10,
+        500,
+    ));
+    assert_eq!(transactions.len(), 1);
+    let transaction = transactions.first().unwrap();
+    assert_eq!(transaction.txid, txid);
+    assert!(matches!(
+        transaction.transaction_type,
+        TransactionType::Incoming
+    ));
+    assert_eq!(transaction.received, 100_000_000);
+    assert_eq!(transaction.sent, 0);
+    assert!(transaction.confirmation_time.is_none());
+    drop(guard);
+
+    // confirmed
+    mine(false);
+    let transactions = party.list_transactions_with_sync();
+    assert_eq!(transactions.len(), 1);
+    let transaction = transactions.first().unwrap();
+    assert_eq!(transaction.txid, txid);
+    assert!(transaction.confirmation_time.is_some());
+}
+
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn incoming() {
+    initialize();
+
+    let mut party = get_empty_party!();
+    incoming_common(&mut party);
+}
+
+#[cfg(feature = "bitcoind")]
+#[test]
+#[parallel]
+fn incoming_bitcoind() {
+    initialize();
+
+    let mut party = get_empty_party!(BITCOIND_URL.to_string());
+    incoming_common(&mut party);
+}
+
+/// As `incoming_bitcoind`, with a node that has no block filter index, so the wallet applies every
+/// block it fetches from the node.
+#[cfg(feature = "bitcoind")]
+#[test]
+#[parallel]
+fn incoming_bitcoind_no_block_filters() {
+    initialize();
+
+    // the node lives on its own isolated chain, so funding and mining go through the node itself
+    let mut party = get_empty_party!(BITCOIND_NO_FILTERS_URL.to_string());
+    fund_wallet_no_filters(&party.get_address());
+    mine_no_filters(1);
+
+    let transactions = party.list_transactions_with_sync();
+    assert_eq!(transactions.len(), 1);
+    let transaction = transactions.first().unwrap();
+    assert!(matches!(
+        transaction.transaction_type,
+        TransactionType::Incoming
+    ));
+    assert_eq!(transaction.received, 100_000_000);
+    assert_eq!(transaction.sent, 0);
+    assert!(transaction.confirmation_time.is_some());
+}
