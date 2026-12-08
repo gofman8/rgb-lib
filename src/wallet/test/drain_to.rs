@@ -394,3 +394,142 @@ fn begin_end() {
     let bak_info_after = party.db_backup_info();
     assert!(bak_info_after.last_operation_timestamp > bak_info_before.last_operation_timestamp);
 }
+
+/// A burn begun without a dry run reserves its inputs, which a drain spends anyway, as it spends
+/// all the wallet UTXOs: the asset balance and the asset list must still be reported afterwards.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn pending_burn() {
+    initialize();
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = offline_party!(get_test_wallet(true, None));
+
+    // issue
+    let asset = party.issue_asset_ifa(None, None, None);
+
+    // begin a burn without a dry run: the burn is initiated and its inputs are reserved
+    let res = party
+        .wallet
+        .burn_begin(
+            party.online,
+            asset.asset_id.clone(),
+            AMOUNT_SMALL,
+            None,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            false,
+        )
+        .unwrap();
+    let batch_transfer_idx = res.batch_transfer_idx.unwrap();
+    let burn_txid = psbt_txid(&res.psbt);
+    assert!(party.check_test_transfer_status_sender(&burn_txid, TransferStatus::Initiated));
+    let num_burn_inputs = Psbt::from_str(&res.psbt).unwrap().unsigned_tx.input.len();
+    let num_reserved = party
+        .db_reserved_txos()
+        .iter()
+        .filter(|r| r.reserved_for_colored == Some(batch_transfer_idx))
+        .count();
+    assert_eq!(num_reserved, num_burn_inputs);
+
+    // drain
+    party.drain_to(&rcv_party.get_address());
+
+    // the asset balance and the asset list are still reported
+    let result = party.get_asset_balance_result(&asset.asset_id);
+    assert!(result.is_ok(), "{result:?}");
+    let result = party.wallet.list_assets(vec![]);
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// A send waiting for its counterparty reserves its inputs, which a drain spends anyway, as it
+/// spends all the wallet UTXOs: the asset balance and the asset list must still be reported
+/// afterwards.
+#[cfg(feature = "electrum")]
+#[test]
+#[parallel]
+fn pending_send() {
+    initialize();
+
+    // wallets
+    let mut party = get_funded_party!();
+    let mut rcv_party = offline_party!(get_test_wallet(true, None));
+
+    // issue
+    let asset = party.issue_asset_nia(None);
+
+    // send with the out-of-band exchange and no ACK: the send waits for the counterparty and its
+    // inputs are reserved
+    let receive_data = rcv_party
+        .wallet
+        .witness_receive(
+            None,
+            None,
+            Assignment::Any,
+            ReceiveAmountPolicy::Whatever,
+            default_rcv_expiration(),
+            vec![],
+            MIN_CONFIRMATIONS,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    let recipient_map = HashMap::from([(
+        asset.asset_id.clone(),
+        vec![Recipient {
+            assignment: Assignment::Fungible(AMOUNT_SMALL),
+            recipient_id: receive_data.recipient_id,
+            public_key: Some(receive_data.public_key),
+            expiration_timestamp: Some(receive_data.expiration_timestamp),
+            encryption: Encryption::Optional,
+            witness_data: Some(WitnessData {
+                amount_sat: 1000,
+                blinding: None,
+            }),
+            transport_endpoints: vec![],
+        }],
+    )]);
+    let res = party
+        .wallet
+        .send_begin(
+            party.online,
+            recipient_map,
+            false,
+            FEE_RATE,
+            MIN_CONFIRMATIONS,
+            default_send_expiration(),
+            None,
+            true,
+        )
+        .unwrap();
+    let signed_psbt = party.wallet.sign_psbt(res.psbt, None).unwrap();
+    let num_send_inputs = Psbt::from_str(&signed_psbt)
+        .unwrap()
+        .unsigned_tx
+        .input
+        .len();
+    let OperationResult {
+        txid,
+        batch_transfer_idx,
+        ..
+    } = party.wallet.send_end(party.online, signed_psbt).unwrap();
+    assert!(party.check_test_transfer_status_sender(&txid, TransferStatus::WaitingCounterparty));
+    let num_reserved = party
+        .db_reserved_txos()
+        .iter()
+        .filter(|r| r.reserved_for_colored == Some(batch_transfer_idx))
+        .count();
+    assert_eq!(num_reserved, num_send_inputs);
+
+    // drain
+    party.drain_to(&rcv_party.get_address());
+
+    // the asset balance and the asset list are still reported
+    let result = party.get_asset_balance_result(&asset.asset_id);
+    assert!(result.is_ok(), "{result:?}");
+    let result = party.wallet.list_assets(vec![]);
+    assert!(result.is_ok(), "{result:?}");
+}
